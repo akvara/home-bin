@@ -124,7 +124,7 @@ SECONDS=0
 speed() {
   RUN=$((RUN + 1))
   SEC=SPEED
-  step "Speed test $RUN/$RUNS" "$T_SPEED" networkQuality -c
+  step "Speed test $RUN/$RUNS" "$T_SPEED" networkQuality -c -s
   echo >> "$work/sec.SPEED"
   gap_start=$SECONDS
   gap_done=$DONE
