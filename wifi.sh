@@ -1,6 +1,8 @@
 #!/bin/bash
 # Measures Wi-Fi and internet speed on macOS and saves everything to one text file.
-# Usage: bash wifi_measure.sh [target file]
+# The speed tests are spread out between the other steps, at least GAP seconds apart,
+# so one short dip or peak does not decide the result.
+# Usage: bash wifi.sh [target file]
 
 set +o noclobber  # allow > to overwrite files even if the shell is set to refuse
 
@@ -8,10 +10,14 @@ f="${1:-$HOME/Downloads/wifi_measure.txt}"
 
 # Expected seconds per step (only used to draw the bar and the time left)
 T_SPEED=20 T_WIFI=6 T_SSID=1 T_ARP=5 T_ROUTE=1 T_NETTOP=12
-TOTAL=$((3 * T_SPEED + T_WIFI + T_SSID + T_ARP + T_ROUTE + T_NETTOP))
+RUNS=5   # speed tests (one takes about 20 s; networkQuality decides when to stop)
+GAP=15   # shortest time between two speed tests, in seconds
+TOTAL=$((RUNS * T_SPEED + (RUNS - 1) * GAP))
 DONE=0
 FAILED=0
 SPIN=""
+SEC=""     # section that step writes to
+RUN=0
 
 # Results go to a temporary file that replaces the target only at the end
 tmp=$(mktemp "$f.XXXXXX") || exit 1
@@ -78,6 +84,11 @@ mbps() {
   [ -n "$bits" ] && echo $((bits / 1000000))
 }
 
+# Middle value of a file with one number per line (average of the two middle ones if even)
+median() {
+  sort -n "$1" | awk '{ v[NR] = $1 } END { print int((v[int((NR + 1) / 2)] + v[int(NR / 2) + 1]) / 2) }'
+}
+
 # step <label> <expected seconds> <command...>: runs it and adds its output to the file
 step() {
   local label="$1" est="$2" start=$SECONDS rc note="" down up
@@ -86,13 +97,15 @@ step() {
   "$@" > "$work/out" 2> "$work/err"
   rc=$?
   stop_spinner
-  cat "$work/out" >> "$tmp"
+  [ -n "$SEC" ] && cat "$work/out" >> "$work/sec.$SEC"
   DONE=$((DONE + est))
 
   if [ "$rc" -eq 0 ]; then
     down=$(mbps dl_throughput)
     up=$(mbps ul_throughput)
     [ -n "$down" ] && [ -n "$up" ] && note="↓ $down  ↑ $up Mbps"
+    [ -n "$down" ] && echo "$down" >> "$work/down"
+    [ -n "$up" ] && echo "$up" >> "$work/up"
     printf '%s %s✓%s %-18s %s%5s%s  %s\n' "$CLR" "$G" "$N" "$label" \
       "$D" "$(mmss $((SECONDS - start)))" "$N" "$note"
   else
@@ -103,30 +116,57 @@ step() {
   fi
 }
 
-section() { echo "=== $1 ===" >> "$tmp"; }
 default_route() { netstat -rn | grep default; }
 
 printf '\n %sWi-Fi check%s  %sabout %s%s\n\n' "$B" "$N" "$D" "$(mmss "$TOTAL")" "$N"
 SECONDS=0
 
-section SPEED
-for n in 1 2 3; do
-  step "Speed test $n/3" "$T_SPEED" networkQuality -c
-  echo >> "$tmp"
-done
-section WIFI
-step "Wi-Fi details" "$T_WIFI" system_profiler SPAirPortDataType
-section SSID
-step "Network name" "$T_SSID" ipconfig getsummary en0
-section ARP
-step "Devices nearby" "$T_ARP" arp -a
-step "Default route" "$T_ROUTE" default_route
-section NETTOP
-step "Traffic by app" "$T_NETTOP" nettop -P -L 2 -s 10 -x
+speed() {
+  RUN=$((RUN + 1))
+  SEC=SPEED
+  step "Speed test $RUN/$RUNS" "$T_SPEED" networkQuality -c
+  echo >> "$work/sec.SPEED"
+  gap_start=$SECONDS
+  gap_done=$DONE
+}
+
+# Waits out what is left of GAP after the steps since the last speed test
+rest() {
+  local left=$((GAP - (SECONDS - gap_start))) est=$((GAP - (DONE - gap_done)))
+  SEC=""
+  [ "$est" -lt 1 ] && est=1
+  [ "$left" -gt 0 ] && step "Pause" "$est" sleep "$left"
+  DONE=$((gap_done + GAP))
+}
+
+speed
+SEC=WIFI;   step "Wi-Fi details" "$T_WIFI" system_profiler SPAirPortDataType
+rest
+speed
+SEC=SSID;   step "Network name" "$T_SSID" ipconfig getsummary en0
+SEC=ARP;    step "Devices nearby" "$T_ARP" arp -a
+rest
+speed
+SEC=NETTOP; step "Traffic by app" "$T_NETTOP" nettop -P -L 2 -s 10 -x
+rest
+speed
+SEC=ARP;    step "Default route" "$T_ROUTE" default_route
+rest
+speed
+
+# The file keeps its usual section order, whatever order the steps ran in
+for name in SPEED WIFI SSID ARP NETTOP; do
+  echo "=== $name ==="
+  cat "$work/sec.$name"
+done > "$tmp"
 
 # -f replaces an existing file without asking
 mv -f "$tmp" "$f" || exit 1
 
 printf '\n %sDone%s in %s: %s\n' "$B$G" "$N" "$(mmss "$SECONDS")" "$f"
+if [ -s "$work/down" ] && [ -s "$work/up" ]; then
+  printf ' Median of %d tests: %s↓ %s  ↑ %s Mbps%s\n' "$(grep -c . "$work/down")" \
+    "$B" "$(median "$work/down")" "$(median "$work/up")" "$N"
+fi
 [ "$FAILED" -gt 0 ] && printf ' %s%d step(s) failed, see ✗ above.%s\n' "$R" "$FAILED" "$N"
 exit 0
